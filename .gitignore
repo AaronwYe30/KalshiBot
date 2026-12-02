@@ -1,0 +1,7 @@
+btc15_predictions.csv
+btc15_predictions.csv.tmp
+btc15_predictions.xlsx
+__pycache__/
+.venv/
+.DS_Store
+kalshi_btc15_bot.backup_*.py
