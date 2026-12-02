@@ -1,0 +1,4 @@
+requests
+openpyxl
+websockets>=14
+cryptography>=42

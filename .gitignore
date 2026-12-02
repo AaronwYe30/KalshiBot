@@ -5,3 +5,4 @@ __pycache__/
 .venv/
 .DS_Store
 kalshi_btc15_bot.backup_*.py
+.env
