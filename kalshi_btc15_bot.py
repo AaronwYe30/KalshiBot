@@ -3,9 +3,10 @@
 Kalshi BTC 15-minute Up/Down prediction tracker.
 
 Every 15-minute window on Kalshi's KXBTC15M series ("BTC price up in next 15 mins?"):
-  1. Shortly after the window opens (once Kalshi posts the target price), it pulls live
-     BTC data (Coinbase spot, order book, trade flow, 1-min candles, Deribit DVOL),
-     runs the short-term signal model, and logs a prediction: UP or DOWN + probability.
+  1. At several checkpoints in the window (0:05, 1:00, 5:00, 10:00 in), it pulls live
+     BTC data (multi-exchange price, Coinbase order book, trade flow, 1-min candles,
+     Deribit DVOL), runs the signal model, blends it with Kalshi's own odds, and logs
+     a guess: OVER or UNDER + the chance it's right.
   2. After the window settles, it pulls Kalshi's official result and records whether
      the prediction was right, Brier scores (model vs. no-signal baseline vs. Kalshi's
      own price), and a paper-trade P&L (no real money is ever traded).
@@ -38,11 +39,15 @@ except ImportError:  # the bot still runs and logs to CSV without openpyxl
 
 # ----------------------------------------------------------------------------- config
 SERIES = "KXBTC15M"
-PREDICT_DELAY_SEC = 5         # guess right at the start of each window (once Kalshi posts the target)
-POLL_SEC = 10                 # main-loop poll interval
-EDGE_MIN = 0.05               # paper-trade only if model beats Kalshi's ask by this much
+# Guess several times per window: seconds after the window opens. Each is its own row,
+# so the Summary tab can compare accuracy and edge by timing.
+CHECKPOINTS_SEC = [5, 60, 300, 600]   # 0:05, 1:00, 5:00 and 10:00 into the window
+CHECKPOINT_GRACE_SEC = 45     # skip a checkpoint if the bot was off when it came around
+POLL_SEC = 5                  # main-loop poll interval
+EDGE_MIN = 0.08               # paper-trade only if the model beats Kalshi's ask by this much
 TILT_K = 0.15                 # how hard signals push the forecast (fraction of 1 sigma)
-VOL_BLEND = 0.5               # weight on realized vol (rest = Deribit implied vol)
+MARKET_WEIGHT = 0.5           # final guess = this much Kalshi's price + the rest the model
+DIST_DOF = 4                  # Student-t degrees of freedom (fat tails); 30+ ~ normal curve
 HERE = os.path.dirname(os.path.abspath(__file__))
 CSV_PATH = os.path.join(HERE, "btc15_predictions.csv")
 XLSX_PATH = os.path.join(HERE, "btc15_predictions.xlsx")
@@ -54,13 +59,14 @@ ET = ZoneInfo("America/New_York")
 
 COLUMNS = [
     # what you'll look at
-    "window_start_et", "window_end_et", "target_price", "spot", "prediction", "confidence",
-    "settle_value", "result", "correct",
+    "window_start_et", "window_end_et", "checkpoint", "target_price", "spot", "prediction",
+    "confidence", "settle_value", "result", "correct",
     # details
-    "ticker", "predicted_at_et", "secs_left", "model_p_up", "baseline_p_up",
+    "ticker", "predicted_at_et", "secs_left", "final_p_up", "model_p_up", "baseline_p_up",
     "kalshi_yes_bid", "kalshi_yes_ask", "kalshi_p_up", "edge_vs_kalshi",
     "signal_score", "sigma_15m_usd", "book_imb", "flow_imb", "rsi14", "vwap60",
-    "paper_side", "paper_price", "brier_model", "brier_baseline", "brier_kalshi", "paper_pnl",
+    "paper_side", "paper_price", "brier_final", "brier_model", "brier_baseline", "brier_kalshi", "paper_pnl",
+    "spot_coinbase", "n_exchanges", "vol_1m_pct",
 ]
 
 SESSION = requests.Session()
@@ -97,6 +103,21 @@ def norm_cdf(x):
     return 0.5 * (1 + math.erf(x / math.sqrt(2)))
 
 
+def t_cdf_std(x, dof=DIST_DOF):
+    """CDF of a Student-t rescaled to unit variance, so sigma keeps its meaning but
+    large jumps get realistic odds. dof >= 30 is effectively the normal curve."""
+    if dof >= 30:
+        return norm_cdf(x)
+    t = x * math.sqrt(dof / (dof - 2))           # unit-variance x -> raw t value
+    c = math.gamma((dof + 1) / 2) / (math.sqrt(dof * math.pi) * math.gamma(dof / 2))
+    f = lambda u: c * (1 + u * u / dof) ** (-(dof + 1) / 2)  # noqa: E731
+    a = abs(t)
+    n = 400                                       # Simpson's rule on [0, |t|]
+    h = a / n if a else 0
+    area = (f(0) + f(a) + sum((4 if i % 2 else 2) * f(i * h) for i in range(1, n))) * h / 3
+    return 0.5 + area if t >= 0 else 0.5 - area
+
+
 def clip(x, lo=-1.0, hi=1.0):
     return max(lo, min(hi, x))
 
@@ -114,6 +135,32 @@ def kalshi_fee(price):
 
 
 # ----------------------------------------------------------------------------- data
+def composite_spot(coinbase_mid):
+    """Kalshi settles on CF Benchmarks' BRTI, a multi-exchange index. Average the
+    mid-prices of several of the exchanges it draws on as a closer stand-in."""
+    mids = [coinbase_mid]
+    sources = [
+        ("https://api.kraken.com/0/public/Ticker", {"pair": "XBTUSD"},
+         lambda d: next(iter(d["result"].values())), lambda t: (t["b"][0], t["a"][0])),
+        ("https://www.bitstamp.net/api/v2/ticker/btcusd/", None,
+         lambda d: d, lambda t: (t["bid"], t["ask"])),
+        ("https://api.gemini.com/v1/pubticker/btcusd", None,
+         lambda d: d, lambda t: (t["bid"], t["ask"])),
+    ]
+    for url, params, unwrap, bidask in sources:
+        try:
+            b, a = (float(x) for x in bidask(unwrap(get(url, params, retries=1))))
+            mid = (a + b) / 2
+            if abs(mid / coinbase_mid - 1) < 0.01:    # ignore a broken or stale feed
+                mids.append(mid)
+        except Exception:  # noqa: BLE001
+            pass
+    mids.sort()
+    n = len(mids)
+    median = mids[n // 2] if n % 2 else (mids[n // 2 - 1] + mids[n // 2]) / 2
+    return median, n
+
+
 def fetch_signals():
     """Pull live BTC data and compute the short-term signal stack."""
     tick = get(f"{COINBASE}/ticker")
@@ -141,9 +188,13 @@ def fetch_signals():
     flow_imb = (buy - sell) / (buy + sell) if buy + sell else 0.0
 
     closes = [c[4] for c in candles]  # newest first
-    rets = [math.log(closes[i] / closes[i + 1]) for i in range(min(60, len(closes) - 1))]
-    m = sum(rets) / len(rets)
-    vol_1m_real = math.sqrt(sum((r - m) ** 2 for r in rets) / (len(rets) - 1))
+
+    def realized(n):
+        rets = [math.log(closes[i] / closes[i + 1]) for i in range(min(n, len(closes) - 1))]
+        m = sum(rets) / len(rets)
+        return math.sqrt(sum((r - m) ** 2 for r in rets) / (len(rets) - 1))
+    # mix the last 15 min with the last hour so a sudden pickup in volatility shows up fast
+    vol_1m_real = math.sqrt(0.5 * realized(15) ** 2 + 0.5 * realized(60) ** 2)
 
     def ema(vals_newest_first, n):
         vals = list(reversed(vals_newest_first))
@@ -174,8 +225,13 @@ def fetch_signals():
         vol_1m_impl = dvol / 100 / math.sqrt(525_600)
     except Exception:  # noqa: BLE001
         pass
-    vol_1m = (VOL_BLEND * vol_1m_real + (1 - VOL_BLEND) * vol_1m_impl
-              if vol_1m_impl else vol_1m_real)
+    # When options price in more movement than we've seen lately, trust them more.
+    if vol_1m_impl is None:
+        vol_1m = vol_1m_real
+    elif vol_1m_impl > vol_1m_real:
+        vol_1m = 0.3 * vol_1m_real + 0.7 * vol_1m_impl
+    else:
+        vol_1m = 0.5 * vol_1m_real + 0.5 * vol_1m_impl
 
     # Combine into one score in [-1, 1]  (+ = bullish). Heuristic weights, untuned:
     # the spreadsheet's model-vs-baseline Brier comparison tells you if they help.
@@ -186,7 +242,9 @@ def fetch_signals():
     score = (0.25 * book_imb + 0.25 * flow_imb + 0.15 * vwap_sig
              + 0.15 * ema_stack + 0.10 * mom_sig + 0.10 * rsi_sig)
 
-    return {"spot": spot, "vol_1m": vol_1m, "score": clip(score), "book_imb": book_imb,
+    spot_cb = spot
+    spot, n_ex = composite_spot(mid)
+    return {"spot": spot, "spot_coinbase": spot_cb, "n_exchanges": n_ex, "vol_1m": vol_1m, "score": clip(score), "book_imb": book_imb,
             "flow_imb": flow_imb, "rsi": rsi, "vwap": vwap}
 
 
@@ -196,8 +254,8 @@ def model_probability(spot, strike, secs_left, sig):
     eff_min = max(secs_left - 40, 5) / 60
     sigma_usd = sig["vol_1m"] * spot * math.sqrt(eff_min)
     tilt = TILT_K * sig["score"] * sigma_usd
-    p_model = norm_cdf((spot + tilt - strike) / sigma_usd)
-    p_base = norm_cdf((spot - strike) / sigma_usd)
+    p_model = t_cdf_std((spot + tilt - strike) / sigma_usd)
+    p_base = t_cdf_std((spot - strike) / sigma_usd)
     return p_model, p_base, sig["vol_1m"] * spot * math.sqrt(15)
 
 
@@ -206,7 +264,10 @@ def load_rows():
     if not os.path.exists(CSV_PATH):
         return []
     with open(CSV_PATH, newline="") as f:
-        return list(csv.DictReader(f))
+        rows = list(csv.DictReader(f))
+    for r in rows:  # rows logged before checkpoints existed were single opening guesses
+        r["checkpoint"] = r.get("checkpoint") or "start"
+    return rows
 
 
 def save_rows(rows):
@@ -222,9 +283,10 @@ def save_rows(rows):
 
 HEADERS = {
     "window_start_et": "Window start (ET)", "window_end_et": "Window end (ET)",
+    "checkpoint": "Checkpoint (min into window)",
     "ticker": "Kalshi ticker", "predicted_at_et": "Predicted at (ET)",
     "secs_left": "Secs left", "spot": "BTC at guess", "target_price": "Target price",
-    "model_p_up": "Model P(Up)", "baseline_p_up": "Baseline P(Up)",
+    "final_p_up": "Final P(Up) (model + Kalshi)", "model_p_up": "Model P(Up)", "baseline_p_up": "Baseline P(Up)",
     "kalshi_yes_bid": "Kalshi YES bid", "kalshi_yes_ask": "Kalshi YES ask",
     "kalshi_p_up": "Kalshi P(Up) (mid)", "prediction": "Guess (Over/Under)",
     "confidence": "Chance guess is right", "edge_vs_kalshi": "Edge vs Kalshi",
@@ -232,16 +294,18 @@ HEADERS = {
     "book_imb": "Book imbalance", "flow_imb": "Flow imbalance", "rsi14": "RSI 14",
     "vwap60": "VWAP 60m", "paper_side": "Paper trade", "paper_price": "Paper entry",
     "settle_value": "Actual (Kalshi settle)", "result": "Actual Over/Under", "correct": "Correct?",
-    "brier_model": "Brier (model)", "brier_baseline": "Brier (baseline)",
+    "brier_final": "Brier (final)", "brier_model": "Brier (model)", "brier_baseline": "Brier (baseline)",
     "brier_kalshi": "Brier (Kalshi)", "paper_pnl": "Paper P&L ($)",
+    "spot_coinbase": "Coinbase price", "n_exchanges": "# exchanges in price",
+    "vol_1m_pct": "Volatility (%/min)",
 }
-NUMERIC = {"secs_left", "spot", "target_price", "model_p_up", "baseline_p_up",
+NUMERIC = {"secs_left", "final_p_up", "brier_final", "spot_coinbase", "n_exchanges", "vol_1m_pct", "spot", "target_price", "model_p_up", "baseline_p_up",
            "kalshi_yes_bid", "kalshi_yes_ask", "kalshi_p_up", "confidence",
            "edge_vs_kalshi", "signal_score", "sigma_15m_usd", "book_imb", "flow_imb",
            "rsi14", "vwap60", "paper_price", "settle_value", "brier_model",
            "brier_baseline", "brier_kalshi", "paper_pnl"}
-PCT = {"model_p_up", "baseline_p_up", "kalshi_p_up", "confidence", "edge_vs_kalshi"}
-USD = {"spot", "target_price", "sigma_15m_usd", "vwap60", "settle_value"}
+PCT = {"final_p_up", "model_p_up", "baseline_p_up", "kalshi_p_up", "confidence", "edge_vs_kalshi"}
+USD = {"spot", "spot_coinbase", "target_price", "sigma_15m_usd", "vwap60", "settle_value"}
 
 
 def write_xlsx(rows):
@@ -264,7 +328,7 @@ def write_xlsx(rows):
     for i, c in enumerate(COLUMNS, start=1):
         col = get_column_letter(i)
         ws.column_dimensions[col].width = (20 if c.endswith("_et") or c == "ticker"
-                                           else 17 if i <= 9 else 13)
+                                           else 17 if i <= 10 else 13)
         for cell in ws[col][1:]:
             if c in PCT:
                 cell.number_format = "0.0%"
@@ -298,7 +362,8 @@ def write_xlsx(rows):
          f'=IFERROR(COUNTIFS({rng("correct")},"YES",{rng("confidence")},">=0.6")/'
          f'(COUNTIFS({rng("correct")},"YES",{rng("confidence")},">=0.6")+'
          f'COUNTIFS({rng("correct")},"NO",{rng("confidence")},">=0.6")),"")', "0.0%"),
-        ("Avg Brier — model (lower = better)", f'=IFERROR(AVERAGE({rng("brier_model")}),"")', "0.0000"),
+        ("Avg Brier — final guess (lower = better)", f'=IFERROR(AVERAGE({rng("brier_final")}),"")', "0.0000"),
+        ("Avg Brier — model alone", f'=IFERROR(AVERAGE({rng("brier_model")}),"")', "0.0000"),
         ("Avg Brier — no-signal baseline", f'=IFERROR(AVERAGE({rng("brier_baseline")}),"")', "0.0000"),
         ("Avg Brier — Kalshi market price", f'=IFERROR(AVERAGE({rng("brier_kalshi")}),"")', "0.0000"),
         ("Paper trades taken", f'=COUNTIF({rng("paper_side")},"BUY*")', "0"),
@@ -309,9 +374,37 @@ def write_xlsx(rows):
     for label, formula, fmt in items:
         s.append([label, formula])
         s.cell(row=s.max_row, column=2).number_format = fmt
+    # Breakdown by checkpoint
+    s.append([])
+    s.append(["By checkpoint", "Guesses settled", "Accuracy", "Brier (final)",
+              "Brier (Kalshi)", "Paper trades", "Paper P&L"])
+    hdr_row = s.max_row
+    for cell in s[hdr_row]:
+        cell.font = Font(bold=True)
+    cps = [f"{c // 60}:{c % 60:02d}" for c in CHECKPOINTS_SEC]
+    if any(r.get("checkpoint") == "start" for r in rows):
+        cps.append("start")
+    for cp in cps:
+        crit = f'{rng("checkpoint")},"{cp}"'
+        rr = s.max_row + 1
+        s.append([
+            "start (older rows)" if cp == "start" else cp,
+            f'=COUNTIFS({crit},{rng("correct")},"YES")+COUNTIFS({crit},{rng("correct")},"NO")',
+            f'=IFERROR(COUNTIFS({crit},{rng("correct")},"YES")/B{rr},"")',
+            f'=IFERROR(AVERAGEIFS({rng("brier_final")},{crit}),"")',
+            f'=IFERROR(AVERAGEIFS({rng("brier_kalshi")},{crit}),"")',
+            f'=COUNTIFS({crit},{rng("paper_side")},"BUY*")',
+            f'=SUMIFS({rng("paper_pnl")},{crit})',
+        ])
+        for col, fmt in zip("BCDEFG", ["0", "0.0%", "0.0000", "0.0000", "0", "$0.00;[Red]-$0.00"]):
+            s[f"{col}{rr}"].number_format = fmt
+    for col in "CDEFG":
+        s.column_dimensions[col].width = 14
     s.append([])
     s.append(["How to read this: accuracy near 50% is normal for 15-min BTC."])
     s.append(["The real test: does the model's Brier score beat the baseline and Kalshi's price?"])
+    s.append(["Later checkpoints are more accurate because less time is left; the edge-vs-Kalshi"
+              " and paper P&L columns show whether any timing actually pays."])
     s.column_dimensions["A"].width = 44
     s.column_dimensions["B"].width = 16
     try:
@@ -334,7 +427,7 @@ def market_by_ticker(ticker):
     return get(f"{KALSHI}/markets/{ticker}")["market"]
 
 
-def make_prediction(m):
+def make_prediction(m, checkpoint_sec=None):
     strike = m.get("floor_strike")
     if strike is None:
         return None
@@ -346,27 +439,34 @@ def make_prediction(m):
     nb, na = fnum(m.get("no_bid_dollars"), 0), fnum(m.get("no_ask_dollars"), 0)
     k_mid = (yb + ya) / 2 if ya > 0 else None
 
+    # Final guess: blend the model with Kalshi's own price (usually well calibrated).
+    p_final = (MARKET_WEIGHT * k_mid + (1 - MARKET_WEIGHT) * p_model) if k_mid is not None else p_model
+
+    # Paper trades use the raw model: it has to disagree with the market by EDGE_MIN.
     paper_side, paper_price = "", ""
     if ya > 0 and p_model - ya >= EDGE_MIN:
         paper_side, paper_price = "BUY YES", ya
     elif na > 0 and (1 - p_model) - na >= EDGE_MIN:
         paper_side, paper_price = "BUY NO", na
 
-    pred = "OVER" if p_model >= 0.5 else "UNDER"
+    pred = "OVER" if p_final >= 0.5 else "UNDER"
+    cp = f"{checkpoint_sec // 60}:{checkpoint_sec % 60:02d}" if checkpoint_sec is not None else ""
     return {
         "window_start_et": fmt_et(parse_ts(m["open_time"])),
         "window_end_et": fmt_et(close),
+        "checkpoint": cp,
         "ticker": m["ticker"],
         "predicted_at_et": fmt_et(datetime.now(timezone.utc)),
         "secs_left": round(secs_left),
         "spot": round(sig["spot"], 2),
         "target_price": float(strike),
+        "final_p_up": round(p_final, 4),
         "model_p_up": round(p_model, 4),
         "baseline_p_up": round(p_base, 4),
         "kalshi_yes_bid": yb, "kalshi_yes_ask": ya,
         "kalshi_p_up": round(k_mid, 4) if k_mid is not None else "",
         "prediction": pred,
-        "confidence": round(max(p_model, 1 - p_model), 4),
+        "confidence": round(max(p_final, 1 - p_final), 4),
         "edge_vs_kalshi": round(p_model - k_mid, 4) if k_mid is not None else "",
         "signal_score": round(sig["score"], 3),
         "sigma_15m_usd": round(sigma15, 2),
@@ -375,11 +475,19 @@ def make_prediction(m):
         "rsi14": round(sig["rsi"], 1),
         "vwap60": round(sig["vwap"], 2),
         "paper_side": paper_side, "paper_price": paper_price,
+        "spot_coinbase": round(sig["spot_coinbase"], 2),
+        "n_exchanges": sig["n_exchanges"],
+        "vol_1m_pct": round(sig["vol_1m"] * 100, 4),
     }
 
 
-def settle(row):
-    m = market_by_ticker(row["ticker"])
+def settle(row, cache=None):
+    if cache is not None and row["ticker"] in cache:
+        m = cache[row["ticker"]]
+    else:
+        m = market_by_ticker(row["ticker"])
+        if cache is not None:
+            cache[row["ticker"]] = m
     res = (m.get("result") or "").lower()
     if res not in ("yes", "no"):
         return False
@@ -387,6 +495,8 @@ def settle(row):
     row["settle_value"] = fnum(m.get("expiration_value"), "")
     row["result"] = "OVER" if y else "UNDER"
     row["correct"] = "YES" if row["prediction"] == row["result"] else "NO"
+    if row.get("final_p_up") not in ("", None):
+        row["brier_final"] = round((float(row["final_p_up"]) - y) ** 2, 4)
     row["brier_model"] = round((float(row["model_p_up"]) - y) ** 2, 4)
     row["brier_baseline"] = round((float(row["baseline_p_up"]) - y) ** 2, 4)
     if row.get("kalshi_p_up") not in ("", None):
@@ -409,33 +519,45 @@ def main():
     while True:
         try:
             changed = False
-            # 1) predict the current window once
+            # 1) guess at each checkpoint of the current window
             m = current_market()
-            if m and not any(r["ticker"] == m["ticker"] for r in rows):
+            if m:
                 since_open = (datetime.now(timezone.utc) - parse_ts(m["open_time"])).total_seconds()
-                if since_open >= PREDICT_DELAY_SEC:
-                    row = make_prediction(m)
+                done_cps = {r.get("checkpoint", "") for r in rows if r["ticker"] == m["ticker"]}
+                for cp in CHECKPOINTS_SEC:
+                    label = f"{cp // 60}:{cp % 60:02d}"
+                    if label in done_cps or not (cp <= since_open <= cp + CHECKPOINT_GRACE_SEC):
+                        continue
+                    row = make_prediction(m, cp)
                     if row:
                         rows.append(row)
                         changed = True
-                        log(f"{row['ticker']}: target ${row['target_price']:,.2f}, spot "
+                        log(f"{row['ticker']} @{label}: target ${row['target_price']:,.2f}, spot "
                             f"${row['spot']:,.2f} -> {row['prediction']} "
-                            f"(P(Up)={row['model_p_up']:.1%}, Kalshi {row['kalshi_p_up'] or 'n/a'}"
+                            f"({row['confidence']:.1%} sure; model P(Up) {row['model_p_up']:.1%}, "
+                            f"Kalshi {row['kalshi_p_up'] or 'n/a'}"
                             f"{', paper ' + row['paper_side'] if row['paper_side'] else ''})")
+                    break  # at most one checkpoint per loop; data for the next is refetched
             # 2) settle finished windows
             now_et = datetime.now(ET).strftime("%Y-%m-%d %H:%M:%S")
+            cache = {}
+            newly = set()
             for r in rows:
                 if not r.get("result") and r["window_end_et"] < now_et:
-                    if settle(r):
+                    if settle(r, cache):
                         changed = True
-                        log(f"{r['ticker']}: settled {r['result']} @ {r['settle_value']} — "
-                            f"predicted {r['prediction']} -> {'✓' if r['correct'] == 'YES' else '✗'}")
+                        newly.add(r["ticker"])
+            for t in newly:
+                rs = [r for r in rows if r["ticker"] == t]
+                marks = " ".join(f"{r.get('checkpoint') or 'start'}:{r['prediction'][0]}"
+                                 f"{'✓' if r['correct'] == 'YES' else '✗'}" for r in rs)
+                log(f"{t}: settled {rs[0]['result']} @ {rs[0]['settle_value']} — {marks}")
             if changed:
                 save_rows(rows)
                 done = [r for r in rows if r.get("correct")]
                 if done:
                     acc = sum(r["correct"] == "YES" for r in done) / len(done)
-                    log(f"Running accuracy: {acc:.1%} over {len(done)} settled windows")
+                    log(f"Running accuracy: {acc:.1%} over {len(done)} settled guesses (all checkpoints)")
         except KeyboardInterrupt:
             raise
         except Exception as e:  # noqa: BLE001
