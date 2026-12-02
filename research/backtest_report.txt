@@ -1,0 +1,34 @@
+
+=== checkpoint 0:00 into window (tau 900s before close), lambda 1000
+  validation Oct 21-31: n=1040  accuracy  current-bot 0.534 | trained 0.545 | Model0 0.549   logloss  bot 0.6912 | trained 0.6882
+     trained, most-confident share -> accuracy: top 50% 0.571, top 25% 0.596, top 10% 0.567
+  TEST Nov 29+: n=303  accuracy  current-bot 0.525 | trained 0.488 | Model0 0.521   logloss  bot 0.6966 | trained 0.6929
+     with Kalshi price (n=286): accuracy  Kalshi 0.524 | bot+Kalshi 0.521 | trained+Kalshi 0.503   logloss  Kalshi 0.6948 | bot+K 0.6950 | trained+K 0.6939
+     trained, most-confident share -> accuracy: top 50% 0.536, top 25% 0.587, top 10% 0.467
+  top weights (deployed): r30 +0.06, z +0.05, open_gap +0.05, r10 +0.03, hs +0.02
+
+=== checkpoint 1:00 into window (tau 840s before close), lambda 1000
+  validation Oct 21-31: n=1040  accuracy  current-bot 0.598 | trained 0.591 | Model0 0.599   logloss  bot 0.6766 | trained 0.6663
+     trained, most-confident share -> accuracy: top 50% 0.638, top 25% 0.681, top 10% 0.760
+  TEST Nov 29+: n=303  accuracy  current-bot 0.564 | trained 0.574 | Model0 0.574   logloss  bot 0.6873 | trained 0.6690
+     with Kalshi price (n=286): accuracy  Kalshi 0.580 | bot+Kalshi 0.577 | trained+Kalshi 0.577   logloss  Kalshi 0.6746 | bot+K 0.6780 | trained+K 0.6707
+     trained, most-confident share -> accuracy: top 50% 0.642, top 25% 0.680, top 10% 0.667
+  top weights (deployed): z +0.12, r60 +0.10, since_open +0.10, open_gap +0.08, r30 +0.05
+
+=== checkpoint 5:00 into window (tau 600s before close), lambda 100
+  validation Oct 21-31: n=1040  accuracy  current-bot 0.698 | trained 0.710 | Model0 0.704   logloss  bot 0.6002 | trained 0.5758
+     with Kalshi price (n=1040): accuracy  Kalshi 0.702 | bot+Kalshi 0.704 | trained+Kalshi 0.707   logloss  Kalshi 0.5783 | bot+K 0.5826 | trained+K 0.5759
+     trained, most-confident share -> accuracy: top 50% 0.777, top 25% 0.842, top 10% 0.933
+  TEST Nov 29+: n=303  accuracy  current-bot 0.700 | trained 0.686 | Model0 0.686   logloss  bot 0.5927 | trained 0.5805
+     with Kalshi price (n=287): accuracy  Kalshi 0.679 | bot+Kalshi 0.686 | trained+Kalshi 0.679   logloss  Kalshi 0.5877 | bot+K 0.5899 | trained+K 0.5853
+     trained, most-confident share -> accuracy: top 50% 0.788, top 25% 0.880, top 10% 0.967
+  top weights (deployed): z +0.42, r300 +0.40, since_open +0.40, open_gap +0.15, r10 -0.07
+
+=== checkpoint 10:00 into window (tau 300s before close), lambda 1
+  validation Oct 21-31: n=1040  accuracy  current-bot 0.797 | trained 0.796 | Model0 0.796   logloss  bot 0.4202 | trained 0.4118
+     with Kalshi price (n=1040): accuracy  Kalshi 0.800 | bot+Kalshi 0.799 | trained+Kalshi 0.793   logloss  Kalshi 0.4054 | bot+K 0.4077 | trained+K 0.4054
+     trained, most-confident share -> accuracy: top 50% 0.935, top 25% 0.969, top 10% 1.000
+  TEST Nov 29+: n=304  accuracy  current-bot 0.783 | trained 0.786 | Model0 0.780   logloss  bot 0.4367 | trained 0.4170
+     with Kalshi price (n=288): accuracy  Kalshi 0.781 | bot+Kalshi 0.778 | trained+Kalshi 0.778   logloss  Kalshi 0.4201 | bot+K 0.4241 | trained+K 0.4156
+     trained, most-confident share -> accuracy: top 50% 0.934, top 25% 1.000, top 10% 1.000
+  top weights (deployed): z +1.32, since_open +1.32, open_gap +0.15, r30 +0.11, r900 -0.11

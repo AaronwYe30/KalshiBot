@@ -21,10 +21,13 @@ Stop:  Ctrl+C (it resumes from the CSV next time you start it).
 """
 
 import csv
+import json
 import math
 import os
 import sys
+import threading
 import time
+from collections import deque
 from datetime import datetime, timezone
 from zoneinfo import ZoneInfo
 
@@ -48,8 +51,11 @@ EDGE_MIN = 0.08               # paper-trade only if the model beats Kalshi's ask
 TILT_K = 0.15                 # how hard signals push the forecast (fraction of 1 sigma)
 MARKET_WEIGHT = 0.5           # final guess = this much Kalshi's price + the rest the model
 DIST_DOF = 4                  # Student-t degrees of freedom (fat tails); 30+ ~ normal curve
+USE_TRAINED_MODEL = True      # use research/direction_model.json (trained on ~4,000 real windows)
+WARMUP_MIN_SEC = 600          # 1-second price history needed before the trained model is used
 HERE = os.path.dirname(os.path.abspath(__file__))
 CSV_PATH = os.path.join(HERE, "btc15_predictions.csv")
+MODEL_PATH = os.path.join(HERE, "research", "direction_model.json")
 XLSX_PATH = os.path.join(HERE, "btc15_predictions.xlsx")
 
 KALSHI = "https://api.elections.kalshi.com/trade-api/v2"
@@ -62,6 +68,7 @@ COLUMNS = [
     "window_start_et", "window_end_et", "checkpoint", "target_price", "spot", "prediction",
     "confidence", "settle_value", "result", "correct",
     # details
+    "confident", "model_used",
     "ticker", "predicted_at_et", "secs_left", "final_p_up", "model_p_up", "baseline_p_up",
     "kalshi_yes_bid", "kalshi_yes_ask", "kalshi_p_up", "edge_vs_kalshi",
     "signal_score", "sigma_15m_usd", "book_imb", "flow_imb", "rsi14", "vwap60",
@@ -132,6 +139,107 @@ def fnum(x, default=None):
 def kalshi_fee(price):
     """Kalshi taker fee per contract (rounded up to the cent)."""
     return math.ceil(0.07 * price * (1 - price) * 100) / 100
+
+
+# ----------------------------------------------------------------------------- 1-second prices
+class PriceSampler(threading.Thread):
+    """Records the Coinbase BTC-USD mid once per second (2 hours kept). The trained model was built
+    on Kalshi's 1-second BRTI index; a 1-second Coinbase mid tracks it closely (tested: same pick
+    93-100% of the time, probabilities within ~1-2 points)."""
+
+    def __init__(self):
+        super().__init__(daemon=True)
+        self.buf = deque(maxlen=7200)
+        self.lock = threading.Lock()
+        self.session = requests.Session()
+        self.session.headers["User-Agent"] = "btc15-tracker/1.0"
+
+    def run(self):
+        while True:
+            time.sleep(max(0.0, 1.0 - (time.time() % 1.0)) + 0.05)
+            try:
+                t = self.session.get(f"{COINBASE}/ticker", timeout=3).json()
+                mid = (float(t["bid"]) + float(t["ask"])) / 2
+                sec = int(round(time.time() - 0.05)) * 1000
+                with self.lock:
+                    if not self.buf or self.buf[-1][0] < sec:
+                        self.buf.append((sec, mid))
+            except Exception:  # noqa: BLE001
+                pass
+
+    def snapshot(self):
+        with self.lock:
+            return list(self.buf)
+
+
+def load_trained_model():
+    if not USE_TRAINED_MODEL or not os.path.exists(MODEL_PATH):
+        return None
+    with open(MODEL_PATH) as f:
+        return json.load(f)
+
+
+def trained_probability(model, buf, candles, strike, close_dt, prev):
+    """Same 14 features the direction model was trained on, computed from the 1-second buffer
+    (older prices fall back to 1-minute candle closes). Returns (p_up, model0_p_up, tau_used,
+    confident_threshold) or None while warming up."""
+    if not buf or buf[-1][0] - buf[0][0] < WARMUP_MIN_SEC * 1000:
+        return None
+    ts = [b[0] for b in buf]
+    vs = [b[1] for b in buf]
+    now = ts[-1]
+    close_ms = int(close_dt.timestamp() * 1000)
+    secs_left = (close_ms - now) / 1000
+    if secs_left <= 60:
+        return None
+    candle = {int(c[0]) * 1000: c[4] for c in candles}
+
+    import bisect
+
+    def val(t):
+        if t >= ts[0]:
+            return vs[max(bisect.bisect_right(ts, t) - 1, 0)]
+        m = (t // 60000) * 60000 - 60000            # candle whose close is the price at minute m+60s
+        for k in range(m, m - 10 * 60000, -60000):
+            if k in candle:
+                return candle[k]
+        return vs[0]
+
+    def sig(t, w):
+        i = bisect.bisect_left(ts, t - w * 1000)
+        j = bisect.bisect_right(ts, t)
+        d = [vs[k + 1] - vs[k] for k in range(i, j - 1) if ts[k + 1] - ts[k] == 1000]
+        if len(d) < 2:
+            return None, 0
+        m = sum(d) / len(d)
+        var = sum((x - m) ** 2 for x in d) / (len(d) - 1)
+        return math.sqrt(max(var, 1e-6)) / model.get("coinbase_vol_scale", 1.0), len(d)
+
+    taus = model["taus"]
+    tau_m = min(taus, key=lambda x: abs(x - secs_left))
+    mdl = model["models"][str(tau_m)]
+    t = now
+    S = vs[-1]
+    s15, n15 = sig(t, 900)
+    s60, _ = sig(t, 3600)
+    if s15 is None or n15 < WARMUP_MIN_SEC - 60:
+        return None
+    tau = secs_left
+    f = {"z": max(-8, min(8, (S - strike + 0.005) / (s15 * math.sqrt(tau - 40))))}
+    for h in (10, 30, 60, 300, 900, 3600):
+        f[f"r{h}"] = max(-6, min(6, (S - val(t - h * 1000)) / (s15 * math.sqrt(h))))
+    So = val(close_ms - 900_000)
+    f["since_open"] = (0.0 if tau_m == 900 else
+                       max(-6, min(6, (S - So) / (s15 * math.sqrt(max(900 - tau, 1))))))
+    f["open_gap"] = max(-6, min(6, (So - strike) / (s15 * math.sqrt(860))))
+    f["vol_ratio"] = math.log(s15 / s60)
+    f["vol"] = math.log(s15)
+    hr = (t // 3_600_000) % 24
+    f["hs"], f["hc"], f["prev"] = math.sin(2 * math.pi * hr / 24), math.cos(2 * math.pi * hr / 24), prev
+    w = mdl["w"]
+    zsum = w[0] + sum(w[i + 1] * (f[n] - mdl["mu"][i]) / mdl["sd"][i] for i, n in enumerate(model["names"]))
+    p = 1 / (1 + math.exp(-max(-30, min(30, zsum))))
+    return p, norm_cdf(f["z"]), tau_m, mdl.get("confident_if_abs_p_minus_half_at_least", 1.0), S
 
 
 # ----------------------------------------------------------------------------- data
@@ -244,7 +352,7 @@ def fetch_signals():
 
     spot_cb = spot
     spot, n_ex = composite_spot(mid)
-    return {"spot": spot, "spot_coinbase": spot_cb, "n_exchanges": n_ex, "vol_1m": vol_1m, "score": clip(score), "book_imb": book_imb,
+    return {"candles": candles, "spot": spot, "spot_coinbase": spot_cb, "n_exchanges": n_ex, "vol_1m": vol_1m, "score": clip(score), "book_imb": book_imb,
             "flow_imb": flow_imb, "rsi": rsi, "vwap": vwap}
 
 
@@ -284,6 +392,7 @@ def save_rows(rows):
 HEADERS = {
     "window_start_et": "Window start (ET)", "window_end_et": "Window end (ET)",
     "checkpoint": "Checkpoint (min into window)",
+    "confident": "Confident? (top 25%)", "model_used": "Model used",
     "ticker": "Kalshi ticker", "predicted_at_et": "Predicted at (ET)",
     "secs_left": "Secs left", "spot": "BTC at guess", "target_price": "Target price",
     "final_p_up": "Final P(Up) (model + Kalshi)", "model_p_up": "Model P(Up)", "baseline_p_up": "Baseline P(Up)",
@@ -328,7 +437,7 @@ def write_xlsx(rows):
     for i, c in enumerate(COLUMNS, start=1):
         col = get_column_letter(i)
         ws.column_dimensions[col].width = (20 if c.endswith("_et") or c == "ticker"
-                                           else 17 if i <= 10 else 13)
+                                           else 17 if i <= 12 else 13)
         for cell in ws[col][1:]:
             if c in PCT:
                 cell.number_format = "0.0%"
@@ -358,6 +467,10 @@ def write_xlsx(rows):
         ("Settled", f'=COUNTIF({rng("correct")},"YES")+COUNTIF({rng("correct")},"NO")', "0"),
         ("Correct", f'=COUNTIF({rng("correct")},"YES")', "0"),
         ("Accuracy", "=IFERROR(B4/B3,\"\")", "0.0%"),
+        ("Accuracy on CONFIDENT guesses (trained model's top 25%)",
+         f'=IFERROR(COUNTIFS({rng("correct")},"YES",{rng("confident")},"YES")/'
+         f'(COUNTIFS({rng("correct")},"YES",{rng("confident")},"YES")+'
+         f'COUNTIFS({rng("correct")},"NO",{rng("confident")},"YES")),"")', "0.0%"),
         ("Accuracy when confidence ≥ 60%",
          f'=IFERROR(COUNTIFS({rng("correct")},"YES",{rng("confidence")},">=0.6")/'
          f'(COUNTIFS({rng("correct")},"YES",{rng("confidence")},">=0.6")+'
@@ -377,7 +490,7 @@ def write_xlsx(rows):
     # Breakdown by checkpoint
     s.append([])
     s.append(["By checkpoint", "Guesses settled", "Accuracy", "Brier (final)",
-              "Brier (Kalshi)", "Paper trades", "Paper P&L"])
+              "Brier (Kalshi)", "Paper trades", "Paper P&L", "Confident: settled", "Confident: accuracy"])
     hdr_row = s.max_row
     for cell in s[hdr_row]:
         cell.font = Font(bold=True)
@@ -395,10 +508,13 @@ def write_xlsx(rows):
             f'=IFERROR(AVERAGEIFS({rng("brier_kalshi")},{crit}),"")',
             f'=COUNTIFS({crit},{rng("paper_side")},"BUY*")',
             f'=SUMIFS({rng("paper_pnl")},{crit})',
+            f'=COUNTIFS({crit},{rng("confident")},"YES",{rng("correct")},"YES")+'
+            f'COUNTIFS({crit},{rng("confident")},"YES",{rng("correct")},"NO")',
+            f'=IFERROR(COUNTIFS({crit},{rng("confident")},"YES",{rng("correct")},"YES")/H{rr},"")',
         ])
-        for col, fmt in zip("BCDEFG", ["0", "0.0%", "0.0000", "0.0000", "0", "$0.00;[Red]-$0.00"]):
+        for col, fmt in zip("BCDEFGHI", ["0", "0.0%", "0.0000", "0.0000", "0", "$0.00;[Red]-$0.00", "0", "0.0%"]):
             s[f"{col}{rr}"].number_format = fmt
-    for col in "CDEFG":
+    for col in "CDEFGHI":
         s.column_dimensions[col].width = 14
     s.append([])
     s.append(["How to read this: accuracy near 50% is normal for 15-min BTC."])
@@ -427,7 +543,7 @@ def market_by_ticker(ticker):
     return get(f"{KALSHI}/markets/{ticker}")["market"]
 
 
-def make_prediction(m, checkpoint_sec=None):
+def make_prediction(m, checkpoint_sec=None, trained=None, sampler=None, prev=0.0):
     strike = m.get("floor_strike")
     if strike is None:
         return None
@@ -435,6 +551,15 @@ def make_prediction(m, checkpoint_sec=None):
     sig = fetch_signals()
     secs_left = (close - datetime.now(timezone.utc)).total_seconds()
     p_model, p_base, sigma15 = model_probability(sig["spot"], float(strike), secs_left, sig)
+    model_used, confident, spot_used = "signals (warming up)", "", sig["spot"]
+    if trained and sampler:
+        out = trained_probability(trained, sampler.snapshot(), sig["candles"], float(strike), close, prev)
+        if out:
+            p_model, p_base, tau_m, conf_thr, spot_used = out
+            model_used = f"trained ({tau_m}s model)"
+            confident = "YES" if abs(p_model - 0.5) >= conf_thr else "no"
+    elif not trained:
+        model_used = "signals"
     yb, ya = fnum(m.get("yes_bid_dollars"), 0), fnum(m.get("yes_ask_dollars"), 0)
     nb, na = fnum(m.get("no_bid_dollars"), 0), fnum(m.get("no_ask_dollars"), 0)
     k_mid = (yb + ya) / 2 if ya > 0 else None
@@ -458,7 +583,7 @@ def make_prediction(m, checkpoint_sec=None):
         "ticker": m["ticker"],
         "predicted_at_et": fmt_et(datetime.now(timezone.utc)),
         "secs_left": round(secs_left),
-        "spot": round(sig["spot"], 2),
+        "spot": round(spot_used, 2),
         "target_price": float(strike),
         "final_p_up": round(p_final, 4),
         "model_p_up": round(p_model, 4),
@@ -466,6 +591,7 @@ def make_prediction(m, checkpoint_sec=None):
         "kalshi_yes_bid": yb, "kalshi_yes_ask": ya,
         "kalshi_p_up": round(k_mid, 4) if k_mid is not None else "",
         "prediction": pred,
+        "confident": confident, "model_used": model_used,
         "confidence": round(max(p_final, 1 - p_final), 4),
         "edge_vs_kalshi": round(p_model - k_mid, 4) if k_mid is not None else "",
         "signal_score": round(sig["score"], 3),
@@ -514,6 +640,14 @@ def settle(row, cache=None):
 def main():
     rows = load_rows()
     log(f"Started. {len(rows)} past predictions loaded. Logging to {XLSX_PATH}")
+    trained = load_trained_model()
+    sampler = PriceSampler()
+    sampler.start()
+    if trained:
+        log(f"Trained model loaded ({MODEL_PATH}). It needs ~{WARMUP_MIN_SEC // 60} min of 1-second "
+            "prices first; until then guesses use the signal model.")
+    else:
+        log("No trained model file found — using the signal model.")
     if openpyxl is None:
         log("openpyxl not installed — logging to CSV only (pip install openpyxl).")
     while True:
@@ -528,7 +662,11 @@ def main():
                     label = f"{cp // 60}:{cp % 60:02d}"
                     if label in done_cps or not (cp <= since_open <= cp + CHECKPOINT_GRACE_SEC):
                         continue
-                    row = make_prediction(m, cp)
+                    prev = 0.0   # previous window's result: its target vs this window's target
+                    prior = [r for r in rows if r.get("window_end_et") == fmt_et(parse_ts(m["open_time"]))]
+                    if prior and m.get("floor_strike") is not None:
+                        prev = 1.0 if float(m["floor_strike"]) >= float(prior[0]["target_price"]) else -1.0
+                    row = make_prediction(m, cp, trained, sampler, prev)
                     if row:
                         rows.append(row)
                         changed = True
@@ -536,7 +674,8 @@ def main():
                             f"${row['spot']:,.2f} -> {row['prediction']} "
                             f"({row['confidence']:.1%} sure; model P(Up) {row['model_p_up']:.1%}, "
                             f"Kalshi {row['kalshi_p_up'] or 'n/a'}"
-                            f"{', paper ' + row['paper_side'] if row['paper_side'] else ''})")
+                            f"{', paper ' + row['paper_side'] if row['paper_side'] else ''}"
+                            f"{', CONFIDENT' if row['confident'] == 'YES' else ''}; {row['model_used']})")
                     break  # at most one checkpoint per loop; data for the next is refetched
             # 2) settle finished windows
             now_et = datetime.now(ET).strftime("%Y-%m-%d %H:%M:%S")
